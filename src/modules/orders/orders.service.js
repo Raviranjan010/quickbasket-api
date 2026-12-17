@@ -1,4 +1,5 @@
-const { Types } = require('mongoose');
+const mongoose = require('mongoose');
+const { Types } = mongoose;
 const User = require('../../models/user.model');
 const Product = require('../../models/product.model');
 const Inventory = require('../../models/inventory.model');
@@ -57,16 +58,14 @@ async function placeOrder(customer, body) {
   const distanceKm = haversineKm(deliveryAddress.lat, deliveryAddress.lng, store.storeLat, store.storeLng);
   if (distanceKm > (store.storeRadiusKm || 8)) throw badRequest('Store does not deliver to this address');
 
-  // 1. check products and stock
-  const lines = [];
+  // 1. Validate products, prices, and merge duplicate product lines
+  const linesByProductId = new Map();
   let itemTotal = 0;
   for (const it of items) {
     const product = await Product.findById(it.productId);
     if (!product || product.status !== 'active' || String(product.vendorId) !== String(store._id)) {
       throw badRequest(`Product ${it.productId} is not available in this store`);
     }
-    const inv = await Inventory.findOne({ productId: product._id });
-    if (!inv || inv.stock < it.quantity) throw badRequest(`${product.name} is out of stock`);
 
     // Never trust client-supplied prices; always compute totals from DB product.price.
     if (it.price !== undefined && it.price !== null) {
@@ -77,61 +76,102 @@ async function placeOrder(customer, body) {
         throw badRequest(`Price for ${product.name} has changed, please refresh your cart`);
       }
     }
+
     const unitPrice = product.price;
-    lines.push({ product, quantity: it.quantity, unitPrice });
+    const pid = String(product._id);
+    const existingLine = linesByProductId.get(pid);
+    if (existingLine) {
+      existingLine.quantity += it.quantity;
+    } else {
+      linesByProductId.set(pid, { product, quantity: it.quantity, unitPrice });
+    }
     itemTotal += unitPrice * it.quantity;
   }
+
+  const lines = Array.from(linesByProductId.values());
+  // Sort by productId so concurrent multi-item orders acquire inventory locks in a consistent order.
+  const sortedLines = [...lines].sort((a, b) => String(a.product._id).localeCompare(String(b.product._id)));
 
   const deliveryFee = deliveryFeeForKm(distanceKm);
   const grandTotal = itemTotal + deliveryFee;
 
-  // 2. take payment from wallet if chosen
-  let paymentStatus = 'pending';
-  if (paymentMethod === 'wallet') {
-    const fresh = await User.findById(customer._id);
-    if (fresh.walletBalance < grandTotal) throw badRequest('Insufficient wallet balance');
-    fresh.walletBalance = fresh.walletBalance - grandTotal;
-    await fresh.save();
-    paymentStatus = 'paid';
-  }
+  // 2-4. Atomically decrement stock, debit wallet (if chosen), and persist order inside a transaction
+  const orderNumber = await nextOrderNumber();
+  const session = await mongoose.startSession();
+  let order;
+  try {
+    await session.withTransaction(async () => {
+      for (const l of sortedLines) {
+        const updatedInv = await Inventory.findOneAndUpdate(
+          { productId: l.product._id, stock: { $gte: l.quantity } },
+          { $inc: { stock: -l.quantity } },
+          { session, new: true },
+        );
+        if (!updatedInv) {
+          throw badRequest(`${l.product.name} is out of stock`);
+        }
+      }
 
-  // 3. reduce stock
-  for (const l of lines) {
-    await Inventory.updateOne({ productId: l.product._id }, { $inc: { stock: -l.quantity } });
-  }
+      let paymentStatus = 'pending';
+      if (paymentMethod === 'wallet') {
+        const updatedUser = await User.findOneAndUpdate(
+          { _id: customer._id, walletBalance: { $gte: grandTotal } },
+          { $inc: { walletBalance: -grandTotal } },
+          { session, new: true },
+        );
+        if (!updatedUser) {
+          throw badRequest('Insufficient wallet balance');
+        }
+        paymentStatus = 'paid';
+      }
 
-  // 4. create the order
-  const order = await Order.create({
-    orderNumber: await nextOrderNumber(),
-    userId: customer._id,
-    vendorId: store._id,
-    paymentMethod,
-    paymentStatus,
-    itemTotal,
-    deliveryFee,
-    grandTotal,
-    deliveryAddress,
-  });
+      const [createdOrder] = await Order.create(
+        [
+          {
+            orderNumber,
+            userId: customer._id,
+            vendorId: store._id,
+            paymentMethod,
+            paymentStatus,
+            itemTotal,
+            deliveryFee,
+            grandTotal,
+            deliveryAddress,
+          },
+        ],
+        { session },
+      );
+      order = createdOrder;
 
-  for (const l of lines) {
-    await OrderItem.create({
-      orderId: order._id,
-      productId: l.product._id,
-      name: l.product.name,
-      price: l.unitPrice,
-      quantity: l.quantity,
-      lineTotal: l.unitPrice * l.quantity,
+      await OrderItem.insertMany(
+        lines.map((l) => ({
+          orderId: order._id,
+          productId: l.product._id,
+          name: l.product.name,
+          price: l.unitPrice,
+          quantity: l.quantity,
+          lineTotal: l.unitPrice * l.quantity,
+        })),
+        { session },
+      );
+
+      if (paymentMethod === 'wallet') {
+        await WalletTransaction.create(
+          [
+            {
+              userId: customer._id,
+              orderId: order._id,
+              type: 'debit',
+              amount: grandTotal,
+              reason: 'order_payment',
+            },
+          ],
+          { session },
+        );
+      }
     });
-  }
-
-  if (paymentMethod === 'wallet') {
-    await WalletTransaction.create({
-      userId: customer._id,
-      orderId: order._id,
-      type: 'debit',
-      amount: grandTotal,
-      reason: 'order_payment',
-    });
+  } finally {
+    await session.endSession();
   }
 
   // 5. notify, invoice, rider
