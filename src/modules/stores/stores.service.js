@@ -1,3 +1,4 @@
+const { Types } = require('mongoose');
 const config = require('../../config');
 const User = require('../../models/user.model');
 const Product = require('../../models/product.model');
@@ -7,7 +8,16 @@ const { badRequest, notFound } = require('../../utils/http-error');
 function parseLatLng(query) {
   const lat = Number(query.lat);
   const lng = Number(query.lng);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) throw badRequest('lat and lng are required');
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    throw badRequest('valid lat and lng are required');
+  }
   return { lat, lng };
 }
 
@@ -45,6 +55,7 @@ async function getNearbyStores({ lat, lng }) {
 }
 
 async function getStoreProfile(storeId) {
+  if (!Types.ObjectId.isValid(storeId)) throw notFound('Store not found');
   const v = await User.findById(storeId);
   if (!v || v.role !== 'vendor' || !v.isActive) throw notFound('Store not found');
   return {

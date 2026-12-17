@@ -1,3 +1,4 @@
+const { Types } = require('mongoose');
 const Product = require('../../models/product.model');
 const Inventory = require('../../models/inventory.model');
 const { badRequest, notFound } = require('../../utils/http-error');
@@ -12,16 +13,24 @@ async function setStoreOpen(vendor, { isOpen }) {
 
 /** Store owner updates price / status of one of their products. */
 async function updateProduct(vendor, productId, body) {
+  if (!Types.ObjectId.isValid(productId)) throw notFound('Product not found');
   const product = await Product.findOne({ _id: productId, vendorId: vendor._id });
   if (!product) throw notFound('Product not found');
 
   if (body.price !== undefined) {
-    if (typeof body.price !== 'number' || body.price <= 0) throw badRequest('invalid price');
+    if (typeof body.price !== 'number' || !Number.isFinite(body.price) || body.price <= 0) {
+      throw badRequest('invalid price');
+    }
     product.price = body.price;
   }
   if (body.mrp !== undefined) {
-    if (typeof body.mrp !== 'number' || body.mrp <= 0) throw badRequest('invalid mrp');
+    if (typeof body.mrp !== 'number' || !Number.isFinite(body.mrp) || body.mrp <= 0) {
+      throw badRequest('invalid mrp');
+    }
     product.mrp = body.mrp;
+  }
+  if (product.price > product.mrp) {
+    throw badRequest('price cannot exceed mrp');
   }
   if (body.status !== undefined) {
     if (!['active', 'inactive'].includes(body.status)) throw badRequest('invalid status');
@@ -33,6 +42,7 @@ async function updateProduct(vendor, productId, body) {
 
 /** Store owner sets the stock count after a physical count / new delivery. */
 async function setStock(vendor, productId, { stock }) {
+  if (!Types.ObjectId.isValid(productId)) throw notFound('Product not found');
   if (!Number.isInteger(stock) || stock < 0) throw badRequest('stock must be a non-negative integer');
   const product = await Product.findOne({ _id: productId, vendorId: vendor._id });
   if (!product) throw notFound('Product not found');

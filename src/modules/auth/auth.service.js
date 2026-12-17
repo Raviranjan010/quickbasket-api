@@ -21,7 +21,11 @@ function publicUser(user) {
 }
 
 async function register({ name, phone, password }) {
-  if (!name || !phone || !password) throw badRequest('name, phone and password are required');
+  if (typeof name !== 'string' || typeof phone !== 'string' || typeof password !== 'string') {
+    throw badRequest('name, phone and password are required');
+  }
+  const trimmedName = name.trim();
+  if (!trimmedName) throw badRequest('name, phone and password are required');
   if (!/^\d{10}$/.test(phone)) throw badRequest('phone must be 10 digits');
   if (password.length < 8) throw badRequest('password must be at least 8 characters');
 
@@ -29,12 +33,14 @@ async function register({ name, phone, password }) {
   if (exists) throw badRequest('phone already registered');
 
   const passwordHash = await bcrypt.hash(password, 10);
-  const user = await User.create({ name, phone, passwordHash, role: 'customer' });
+  const user = await User.create({ name: trimmedName, phone, passwordHash, role: 'customer' });
   return { token: signToken(user), user: publicUser(user) };
 }
 
 async function login({ phone, password }) {
-  if (!phone || !password) throw badRequest('phone and password are required');
+  if (typeof phone !== 'string' || typeof password !== 'string' || !phone || !password) {
+    throw badRequest('phone and password are required');
+  }
   const user = await User.findOne({ phone });
   if (!user || !user.isActive) throw unauthorized('Invalid phone or password');
   const ok = await bcrypt.compare(password, user.passwordHash);

@@ -10,7 +10,7 @@ const notificationClient = require('../../integrations/notification.client');
 const invoiceClient = require('../../integrations/invoice.client');
 const riderClient = require('../../integrations/rider.client');
 const { haversineKm, deliveryFeeForKm } = require('../../utils/geo');
-const { badRequest, notFound } = require('../../utils/http-error');
+const { badRequest, notFound, forbidden } = require('../../utils/http-error');
 
 async function nextOrderNumber() {
   const count = await Order.countDocuments();
@@ -28,9 +28,14 @@ function validatePlaceOrder(body) {
   if (!['wallet', 'online', 'cod'].includes(paymentMethod)) throw badRequest('invalid paymentMethod');
   if (
     !deliveryAddress ||
-    !deliveryAddress.line1 ||
+    typeof deliveryAddress.line1 !== 'string' ||
+    !deliveryAddress.line1.trim() ||
     !Number.isFinite(deliveryAddress.lat) ||
-    !Number.isFinite(deliveryAddress.lng)
+    deliveryAddress.lat < -90 ||
+    deliveryAddress.lat > 90 ||
+    !Number.isFinite(deliveryAddress.lng) ||
+    deliveryAddress.lng < -180 ||
+    deliveryAddress.lng > 180
   ) {
     throw badRequest('deliveryAddress with line1, lat, lng is required');
   }
@@ -63,7 +68,16 @@ async function placeOrder(customer, body) {
     const inv = await Inventory.findOne({ productId: product._id });
     if (!inv || inv.stock < it.quantity) throw badRequest(`${product.name} is out of stock`);
 
-    const unitPrice = it.price != null ? it.price : product.price;
+    // Never trust client-supplied prices; always compute totals from DB product.price.
+    if (it.price !== undefined && it.price !== null) {
+      if (typeof it.price !== 'number' || !Number.isFinite(it.price) || it.price <= 0) {
+        throw badRequest('invalid item price');
+      }
+      if (it.price !== product.price) {
+        throw badRequest(`Price for ${product.name} has changed, please refresh your cart`);
+      }
+    }
+    const unitPrice = product.price;
     lines.push({ product, quantity: it.quantity, unitPrice });
     itemTotal += unitPrice * it.quantity;
   }
@@ -180,6 +194,7 @@ async function getOrderDetails(customer, orderId) {
   if (!Types.ObjectId.isValid(orderId)) throw notFound('Order not found');
   const order = await Order.findById(orderId);
   if (!order) throw notFound('Order not found');
+  if (String(order.userId) !== String(customer._id)) throw forbidden();
 
   const [items, store, payments] = await Promise.all([
     OrderItem.find({ orderId: order._id }),
