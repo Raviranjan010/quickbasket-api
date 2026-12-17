@@ -1,6 +1,7 @@
 const { Types } = require('mongoose');
 const Product = require('../../models/product.model');
 const Inventory = require('../../models/inventory.model');
+const cache = require('../../utils/cache');
 const { badRequest, notFound } = require('../../utils/http-error');
 
 function escapeRegex(str) {
@@ -39,29 +40,42 @@ async function listStoreProducts(storeId, query) {
   }
 
   let sort = { popularityScore: -1 };
-  if (query.sort === 'price_asc') sort = { price: 1 };
-  if (query.sort === 'price_desc') sort = { price: -1 };
-
-  const [pageItems, total] = await Promise.all([
-    Product.find(filter)
-      .sort(sort)
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .select('name price mrp images categoryId')
-      .lean(),
-    Product.countDocuments(filter),
-  ]);
-
-  let items = [];
-  if (pageItems.length > 0) {
-    const invs = await Inventory.find({ productId: { $in: pageItems.map((p) => p._id) } })
-      .select('productId stock')
-      .lean();
-    const invByProductId = new Map(invs.map((inv) => [String(inv.productId), inv]));
-    items = pageItems.map((p) => toListItem(p, invByProductId.get(String(p._id))));
+  let sortKey = 'popular';
+  if (query.sort === 'price_asc') {
+    sort = { price: 1 };
+    sortKey = 'price_asc';
+  }
+  if (query.sort === 'price_desc') {
+    sort = { price: -1 };
+    sortKey = 'price_desc';
   }
 
-  return { items, page, limit, total };
+  const qNorm = typeof query.q === 'string' ? query.q.trim() : '';
+  const storeVer = await cache.getVersion(`qb:v:store:${storeId}`);
+  const cacheKey = `qb:store_products:${storeId}:v${storeVer}:cat=${query.categoryId || ''}:q=${qNorm}:sort=${sortKey}:p=${page}:l=${limit}`;
+
+  return cache.getOrSetJson(cacheKey, 30, async () => {
+    const [pageItems, total] = await Promise.all([
+      Product.find(filter)
+        .sort(sort)
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .select('name price mrp images categoryId')
+        .lean(),
+      Product.countDocuments(filter),
+    ]);
+
+    let items = [];
+    if (pageItems.length > 0) {
+      const invs = await Inventory.find({ productId: { $in: pageItems.map((p) => p._id) } })
+        .select('productId stock')
+        .lean();
+      const invByProductId = new Map(invs.map((inv) => [String(inv.productId), inv]));
+      items = pageItems.map((p) => toListItem(p, invByProductId.get(String(p._id))));
+    }
+
+    return { items, page, limit, total };
+  });
 }
 
 async function getProductDetails(productId) {
