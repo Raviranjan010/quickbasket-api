@@ -13,7 +13,7 @@ function toListItem(p, inv) {
     name: p.name,
     price: p.price,
     mrp: p.mrp,
-    image: p.images[0] || null,
+    image: (p.images && p.images[0]) || null,
     categoryId: String(p.categoryId),
     stock: inv ? inv.stock : 0,
     inStock: !!inv && inv.stock > 0,
@@ -29,10 +29,10 @@ async function listStoreProducts(storeId, query) {
   const page = Math.max(1, Number(query.page) || 1);
   const limit = Math.min(100, Math.max(1, Number(query.limit) || 20));
 
-  const filter = { vendorId: storeId, status: 'active' };
+  const filter = { vendorId: new Types.ObjectId(storeId), status: 'active' };
   if (query.categoryId) {
     if (!Types.ObjectId.isValid(query.categoryId)) throw badRequest('Invalid categoryId');
-    filter.categoryId = query.categoryId;
+    filter.categoryId = new Types.ObjectId(query.categoryId);
   }
   if (typeof query.q === 'string' && query.q.trim()) {
     filter.name = { $regex: escapeRegex(query.q.trim()), $options: 'i' };
@@ -42,14 +42,23 @@ async function listStoreProducts(storeId, query) {
   if (query.sort === 'price_asc') sort = { price: 1 };
   if (query.sort === 'price_desc') sort = { price: -1 };
 
-  const all = await Product.find(filter).sort(sort);
-  const total = all.length;
-  const pageItems = all.slice((page - 1) * limit, page * limit);
+  const [pageItems, total] = await Promise.all([
+    Product.find(filter)
+      .sort(sort)
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .select('name price mrp images categoryId')
+      .lean(),
+    Product.countDocuments(filter),
+  ]);
 
-  const items = [];
-  for (const p of pageItems) {
-    const inv = await Inventory.findOne({ productId: p._id });
-    items.push(toListItem(p, inv));
+  let items = [];
+  if (pageItems.length > 0) {
+    const invs = await Inventory.find({ productId: { $in: pageItems.map((p) => p._id) } })
+      .select('productId stock')
+      .lean();
+    const invByProductId = new Map(invs.map((inv) => [String(inv.productId), inv]));
+    items = pageItems.map((p) => toListItem(p, invByProductId.get(String(p._id))));
   }
 
   return { items, page, limit, total };
@@ -57,10 +66,13 @@ async function listStoreProducts(storeId, query) {
 
 async function getProductDetails(productId) {
   if (!Types.ObjectId.isValid(productId)) throw notFound('Product not found');
-  const product = await Product.findById(productId).populate('vendorId').populate('categoryId');
+  const product = await Product.findById(productId)
+    .populate('vendorId', 'storeName storeAddress isOpen rating ratingCount')
+    .populate('categoryId', 'name')
+    .lean();
   if (!product || product.status !== 'active') throw notFound('Product not found');
 
-  const inv = await Inventory.findOne({ productId: product._id });
+  const inv = await Inventory.findOne({ productId: product._id }).select('stock').lean();
   const vendor = product.vendorId;
   const category = product.categoryId;
 

@@ -31,4 +31,6 @@ const userSchema = new Schema(
   { timestamps: true },
 );
 
+userSchema.index({ role: 1, isActive: 1 });
+
 module.exports = model('User', userSchema);

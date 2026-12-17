@@ -26,29 +26,36 @@ function parseLatLng(query) {
  * A store delivers to a customer if the customer is inside the store's own storeRadiusKm.
  */
 async function getNearbyStores({ lat, lng }) {
-  const vendors = await User.find({ role: 'vendor' });
+  const vendors = await User.find({ role: 'vendor', isActive: true })
+    .select('storeName storeAddress storeLat storeLng storeRadiusKm isOpen rating')
+    .lean();
 
-  const result = [];
+  const matched = [];
   for (const v of vendors) {
-    if (!v.isActive) continue;
-
     const distanceKm = haversineKm(lat, lng, v.storeLat, v.storeLng);
     const radius = v.storeRadiusKm || config.deliveryRadiusKm;
     if (distanceKm > radius) continue;
-
-    const productCount = await Product.countDocuments({ vendorId: v._id, status: 'active' });
-
-    result.push({
-      id: String(v._id),
-      name: v.storeName,
-      address: v.storeAddress,
-      distanceKm: Math.round(distanceKm * 10) / 10,
-      deliveryFee: deliveryFeeForKm(distanceKm),
-      isOpen: v.isOpen,
-      rating: v.rating,
-      productCount,
-    });
+    matched.push({ v, distanceKm });
   }
+
+  if (matched.length === 0) return [];
+
+  const counts = await Product.aggregate([
+    { $match: { vendorId: { $in: matched.map((m) => m.v._id) }, status: 'active' } },
+    { $group: { _id: '$vendorId', count: { $sum: 1 } } },
+  ]);
+  const countByVendorId = new Map(counts.map((c) => [String(c._id), c.count]));
+
+  const result = matched.map(({ v, distanceKm }) => ({
+    id: String(v._id),
+    name: v.storeName,
+    address: v.storeAddress,
+    distanceKm: Math.round(distanceKm * 10) / 10,
+    deliveryFee: deliveryFeeForKm(distanceKm),
+    isOpen: v.isOpen,
+    rating: v.rating,
+    productCount: countByVendorId.get(String(v._id)) || 0,
+  }));
 
   result.sort((a, b) => a.distanceKm - b.distanceKm);
   return result;
