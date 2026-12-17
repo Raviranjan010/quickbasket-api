@@ -18,6 +18,7 @@ async function runMockTests() {
   const Order = require('../src/models/order.model');
   const OrderItem = require('../src/models/order-item.model');
   const OrderJob = require('../src/models/order-job.model');
+  const Counter = require('../src/models/counter.model');
   const notificationClient = require('../src/integrations/notification.client');
   const invoiceClient = require('../src/integrations/invoice.client');
   const riderClient = require('../src/integrations/rider.client');
@@ -89,7 +90,7 @@ async function runMockTests() {
   };
   Product.findById = async () => ({ _id: prodId, vendorId: storeId, status: 'active', name: 'Milk', price: 50 });
   Inventory.findOneAndUpdate = async () => ({ productId: prodId, stock: 9 });
-  Order.countDocuments = async () => 1;
+  Counter.findOneAndUpdate = async () => ({ _id: 'orderNumber', seq: 100002 });
   Order.create = async (docs) => {
     db.order = { ...docs[0], _id: new mongoose.Types.ObjectId(), invoiceNumber: null, riderName: null, createdAt: new Date() };
     return [db.order];

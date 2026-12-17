@@ -19,6 +19,7 @@ async function runMockTests() {
   const Order = require('../src/models/order.model');
   const OrderItem = require('../src/models/order-item.model');
   const OrderJob = require('../src/models/order-job.model');
+  const Counter = require('../src/models/counter.model');
   const WalletTransaction = require('../src/models/wallet-transaction.model');
   const { orderJobsQueue } = require('../src/queues/order-jobs.queue');
   const ordersService = require('../src/modules/orders/orders.service');
@@ -100,10 +101,12 @@ async function runMockTests() {
     return { _id: userId, walletBalance: state.walletBalance };
   };
 
-  Order.countDocuments = async () => state.orderSeq;
+  Counter.findOneAndUpdate = async () => {
+    state.orderSeq++;
+    return { _id: 'orderNumber', seq: 100000 + state.orderSeq };
+  };
   Order.create = async (docs) => {
     return docs.map((d) => {
-      state.orderSeq++;
       const doc = { ...d, _id: new mongoose.Types.ObjectId(), createdAt: new Date(), save: async () => {} };
       state.orders.push(doc);
       return doc;

@@ -2,7 +2,8 @@ const { Schema, model, Types } = require('mongoose');
 
 const orderSchema = new Schema(
   {
-    orderNumber: { type: String, required: true },
+    orderNumber: { type: String, required: true, unique: true },
+    idempotencyKey: { type: String },
     userId: { type: Types.ObjectId, ref: 'User', required: true },
     vendorId: { type: Types.ObjectId, ref: 'User', required: true },
     status: {
@@ -29,6 +30,12 @@ const orderSchema = new Schema(
     riderName: { type: String, default: null },
   },
   { timestamps: true },
+);
+
+orderSchema.index({ userId: 1, createdAt: -1 });
+orderSchema.index(
+  { userId: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } },
 );
 
 module.exports = model('Order', orderSchema);

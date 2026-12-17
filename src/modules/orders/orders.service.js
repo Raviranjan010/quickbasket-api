@@ -8,14 +8,41 @@ const OrderItem = require('../../models/order-item.model');
 const Payment = require('../../models/payment.model');
 const WalletTransaction = require('../../models/wallet-transaction.model');
 const OrderJob = require('../../models/order-job.model');
+const Counter = require('../../models/counter.model');
 const { orderJobsQueue, buildOrderJobs } = require('../../queues/order-jobs.queue');
 const { invalidateStoreAndHome } = require('../../utils/cache');
 const { haversineKm, deliveryFeeForKm } = require('../../utils/geo');
 const { badRequest, notFound, forbidden } = require('../../utils/http-error');
 
 async function nextOrderNumber() {
-  const count = await Order.countDocuments();
-  return `QB${100000 + count + 1}`;
+  const existing = await Counter.findOneAndUpdate(
+    { _id: 'orderNumber' },
+    { $inc: { seq: 1 } },
+    { new: true },
+  );
+  if (existing) {
+    return `QB${existing.seq}`;
+  }
+
+  // First-time counter initialization safely past any existing seeded/test orders.
+  const [count, latest] = await Promise.all([
+    Order.countDocuments(),
+    Order.findOne({ orderNumber: /^QB\d+$/ }).sort({ createdAt: -1 }).select('orderNumber').lean(),
+  ]);
+  const latestNum = latest ? Number(latest.orderNumber.slice(2)) : 100000;
+  const initialBase = Math.max(100000 + count, Number.isFinite(latestNum) ? latestNum : 100000) + 100;
+
+  await Counter.updateOne(
+    { _id: 'orderNumber' },
+    { $setOnInsert: { seq: initialBase } },
+    { upsert: true },
+  );
+  const created = await Counter.findOneAndUpdate(
+    { _id: 'orderNumber' },
+    { $inc: { seq: 1 } },
+    { new: true },
+  );
+  return `QB${created.seq}`;
 }
 
 function validatePlaceOrder(body) {
@@ -47,7 +74,22 @@ function validatePlaceOrder(body) {
  * Body: { storeId, items: [{ productId, quantity, price }], paymentMethod, deliveryAddress: { line1, lat, lng } }
  * `price` is the price the app showed the customer on the product screen.
  */
-async function placeOrder(customer, body) {
+async function placeOrder(customer, body, idempotencyKey) {
+  let normKey = null;
+  if (idempotencyKey !== undefined && idempotencyKey !== null && idempotencyKey !== '') {
+    if (typeof idempotencyKey !== 'string' || idempotencyKey.trim().length > 128) {
+      throw badRequest('Invalid Idempotency-Key');
+    }
+    normKey = idempotencyKey.trim();
+    const existing = await Order.findOne({ userId: customer._id, idempotencyKey: normKey }).lean();
+    if (existing) {
+      const store = await User.findById(existing.vendorId).select('storeName').lean();
+      const summary = formatOrderSummary(existing, store);
+      Object.defineProperty(summary, '_replayed', { value: true, enumerable: false });
+      return summary;
+    }
+  }
+
   validatePlaceOrder(body);
   const { storeId, items, paymentMethod, deliveryAddress } = body;
 
@@ -126,22 +168,20 @@ async function placeOrder(customer, body) {
         paymentStatus = 'paid';
       }
 
-      const [createdOrder] = await Order.create(
-        [
-          {
-            orderNumber,
-            userId: customer._id,
-            vendorId: store._id,
-            paymentMethod,
-            paymentStatus,
-            itemTotal,
-            deliveryFee,
-            grandTotal,
-            deliveryAddress,
-          },
-        ],
-        { session },
-      );
+      const orderDoc = {
+        orderNumber,
+        userId: customer._id,
+        vendorId: store._id,
+        paymentMethod,
+        paymentStatus,
+        itemTotal,
+        deliveryFee,
+        grandTotal,
+        deliveryAddress,
+      };
+      if (normKey) orderDoc.idempotencyKey = normKey;
+
+      const [createdOrder] = await Order.create([orderDoc], { session });
       order = createdOrder;
 
       await OrderItem.insertMany(
@@ -173,6 +213,16 @@ async function placeOrder(customer, body) {
 
       jobs = await OrderJob.insertMany(buildOrderJobs(order._id), { session });
     });
+  } catch (err) {
+    if (err && err.code === 11000 && normKey) {
+      const existing = await Order.findOne({ userId: customer._id, idempotencyKey: normKey }).lean();
+      if (existing) {
+        const summary = formatOrderSummary(existing, store);
+        Object.defineProperty(summary, '_replayed', { value: true, enumerable: false });
+        return summary;
+      }
+    }
+    throw err;
   } finally {
     await session.endSession();
   }
@@ -206,27 +256,58 @@ function formatOrderSummary(order, store) {
 /** Logged-in customer's order history, newest first. Query: page, limit */
 async function listMyOrders(customer, query) {
   const page = Math.max(1, Number(query.page) || 1);
-  const limit = Math.min(50, Number(query.limit) || 10);
+  const limit = Math.min(50, Math.max(1, Number(query.limit) || 10));
 
-  const orders = await Order.find({ userId: customer._id }).sort({ createdAt: -1 });
+  const filter = { userId: customer._id };
+  const [orders, total] = await Promise.all([
+    Order.find(filter)
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean(),
+    Order.countDocuments(filter),
+  ]);
 
-  const result = [];
-  for (const o of orders) {
-    const items = await OrderItem.find({ orderId: o._id });
-    const store = await User.findById(o.vendorId);
-    result.push({
-      ...formatOrderSummary(o, store),
-      itemCount: items.reduce((n, i) => n + i.quantity, 0),
-      firstItemName: items[0] ? items[0].name : null,
-    });
+  if (orders.length === 0) {
+    return { items: [], page, limit, total };
   }
 
-  return {
-    items: result.slice((page - 1) * limit, page * limit),
-    page,
-    limit,
-    total: result.length,
-  };
+  const orderIds = orders.map((o) => o._id);
+  const vendorIds = [...new Set(orders.map((o) => String(o.vendorId)))].map(
+    (id) => new Types.ObjectId(id),
+  );
+
+  const [allItems, stores] = await Promise.all([
+    OrderItem.find({ orderId: { $in: orderIds } })
+      .select('orderId name quantity')
+      .lean(),
+    User.find({ _id: { $in: vendorIds } })
+      .select('storeName')
+      .lean(),
+  ]);
+
+  const storeById = new Map(stores.map((s) => [String(s._id), s]));
+  const itemStatsByOrderId = new Map();
+  for (const item of allItems) {
+    const oid = String(item.orderId);
+    const stat = itemStatsByOrderId.get(oid);
+    if (stat) {
+      stat.itemCount += item.quantity;
+    } else {
+      itemStatsByOrderId.set(oid, { itemCount: item.quantity, firstItemName: item.name });
+    }
+  }
+
+  const items = orders.map((o) => {
+    const stat = itemStatsByOrderId.get(String(o._id));
+    return {
+      ...formatOrderSummary(o, storeById.get(String(o.vendorId)) || null),
+      itemCount: stat ? stat.itemCount : 0,
+      firstItemName: stat ? stat.firstItemName : null,
+    };
+  });
+
+  return { items, page, limit, total };
 }
 
 async function getOrderDetails(customer, orderId) {

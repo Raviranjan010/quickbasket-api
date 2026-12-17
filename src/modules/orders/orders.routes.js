@@ -8,7 +8,8 @@ router.use(requireAuth, requireRole('customer'));
 router.post(
   '/',
   asyncHandler(async (req, res) => {
-    res.status(201).json({ success: true, data: await service.placeOrder(req.user, req.body) });
+    const data = await service.placeOrder(req.user, req.body, req.get('Idempotency-Key'));
+    res.status(data && data._replayed ? 200 : 201).json({ success: true, data });
   }),
 );
 
