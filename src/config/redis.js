@@ -216,4 +216,6 @@ class RedisClient {
   }
 }
 
-module.exports = { RedisClient };
+const redisClient = new RedisClient();
+
+module.exports = { RedisClient, redisClient };

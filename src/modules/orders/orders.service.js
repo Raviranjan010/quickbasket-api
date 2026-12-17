@@ -9,6 +9,7 @@ const Payment = require('../../models/payment.model');
 const WalletTransaction = require('../../models/wallet-transaction.model');
 const OrderJob = require('../../models/order-job.model');
 const { orderJobsQueue, buildOrderJobs } = require('../../queues/order-jobs.queue');
+const { invalidateStoreAndHome } = require('../../utils/cache');
 const { haversineKm, deliveryFeeForKm } = require('../../utils/geo');
 const { badRequest, notFound, forbidden } = require('../../utils/http-error');
 
@@ -176,8 +177,11 @@ async function placeOrder(customer, body) {
     await session.endSession();
   }
 
-  // Enqueue to Redis after commit (if Redis is down, jobs stay durable in OrderJob for worker fallback).
-  await orderJobsQueue.enqueue(jobs);
+  // Enqueue to Redis and invalidate cached store/home stock views after commit.
+  await Promise.allSettled([
+    orderJobsQueue.enqueue(jobs),
+    invalidateStoreAndHome(String(store._id)),
+  ]);
 
   return formatOrderSummary(order, store);
 }

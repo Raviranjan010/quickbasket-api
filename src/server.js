@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const config = require('./config');
 const { connectDb } = require('./config/db');
+const { redisClient } = require('./config/redis');
 const { orderJobsQueue } = require('./queues/order-jobs.queue');
 const app = require('./app');
 
@@ -18,7 +19,7 @@ async function main() {
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down gracefully...`);
     server.close(async () => {
-      await orderJobsQueue.stop();
+      await Promise.allSettled([orderJobsQueue.stop(), redisClient.close()]);
       await mongoose.disconnect();
       process.exit(0);
     });
