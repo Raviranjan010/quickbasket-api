@@ -7,9 +7,8 @@ const Order = require('../../models/order.model');
 const OrderItem = require('../../models/order-item.model');
 const Payment = require('../../models/payment.model');
 const WalletTransaction = require('../../models/wallet-transaction.model');
-const notificationClient = require('../../integrations/notification.client');
-const invoiceClient = require('../../integrations/invoice.client');
-const riderClient = require('../../integrations/rider.client');
+const OrderJob = require('../../models/order-job.model');
+const { orderJobsQueue, buildOrderJobs } = require('../../queues/order-jobs.queue');
 const { haversineKm, deliveryFeeForKm } = require('../../utils/geo');
 const { badRequest, notFound, forbidden } = require('../../utils/http-error');
 
@@ -99,6 +98,7 @@ async function placeOrder(customer, body) {
   const orderNumber = await nextOrderNumber();
   const session = await mongoose.startSession();
   let order;
+  let jobs = [];
   try {
     await session.withTransaction(async () => {
       for (const l of sortedLines) {
@@ -169,20 +169,15 @@ async function placeOrder(customer, body) {
           { session },
         );
       }
+
+      jobs = await OrderJob.insertMany(buildOrderJobs(order._id), { session });
     });
   } finally {
     await session.endSession();
   }
 
-  // 5. notify, invoice, rider
-  await notificationClient.sendOrderPlaced(order, customer);
-  await notificationClient.sendStoreNewOrder(order);
-  const invoice = await invoiceClient.generateInvoice(order);
-  const rider = await riderClient.assignRider(order);
-
-  order.invoiceNumber = invoice.invoiceNumber;
-  order.riderName = rider.riderName;
-  await order.save();
+  // Enqueue to Redis after commit (if Redis is down, jobs stay durable in OrderJob for worker fallback).
+  await orderJobsQueue.enqueue(jobs);
 
   return formatOrderSummary(order, store);
 }

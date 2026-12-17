@@ -18,10 +18,9 @@ async function runMockTests() {
   const Inventory = require('../src/models/inventory.model');
   const Order = require('../src/models/order.model');
   const OrderItem = require('../src/models/order-item.model');
+  const OrderJob = require('../src/models/order-job.model');
   const WalletTransaction = require('../src/models/wallet-transaction.model');
-  const notificationClient = require('../src/integrations/notification.client');
-  const invoiceClient = require('../src/integrations/invoice.client');
-  const riderClient = require('../src/integrations/rider.client');
+  const { orderJobsQueue } = require('../src/queues/order-jobs.queue');
   const ordersService = require('../src/modules/orders/orders.service');
 
   const storeId = new mongoose.Types.ObjectId();
@@ -29,11 +28,8 @@ async function runMockTests() {
   const prodA = new mongoose.Types.ObjectId();
   const prodB = new mongoose.Types.ObjectId();
 
-  // Stub external integrations so mock test stays deterministic and fast
-  notificationClient.sendOrderPlaced = async () => {};
-  notificationClient.sendStoreNewOrder = async () => {};
-  invoiceClient.generateInvoice = async (o) => ({ invoiceNumber: `INV-${o.orderNumber}` });
-  riderClient.assignRider = async () => ({ riderName: 'Aman' });
+  // Stub background queue so Step 3 mock test stays focused on transaction concurrency
+  orderJobsQueue.enqueue = async () => {};
 
   const state = {
     inv: { [String(prodA)]: 5, [String(prodB)]: 0 },
@@ -116,6 +112,7 @@ async function runMockTests() {
   OrderItem.insertMany = async (docs) => {
     state.orderItems.push(...docs);
   };
+  OrderJob.insertMany = async (docs) => docs.map((d) => ({ ...d, _id: new mongoose.Types.ObjectId() }));
   WalletTransaction.create = async (docs) => {
     state.walletTxs.push(...docs);
   };
