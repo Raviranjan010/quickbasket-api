@@ -4,7 +4,7 @@ const { Schema, model, Types } = require('mongoose');
 const paymentSchema = new Schema(
   {
     orderId: { type: Types.ObjectId, ref: 'Order', required: true },
-    gatewayRef: { type: String, required: true },
+    gatewayRef: { type: String, required: true, unique: true },
     amount: { type: Number, required: true },
     status: { type: String, enum: ['success', 'failed'], required: true },
     raw: { type: Schema.Types.Mixed },

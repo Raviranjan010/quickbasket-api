@@ -1,11 +1,37 @@
-const { Types } = require('mongoose');
+const crypto = require('crypto');
+const mongoose = require('mongoose');
+const { Types } = mongoose;
 const config = require('../../config');
 const User = require('../../models/user.model');
 const Order = require('../../models/order.model');
 const Payment = require('../../models/payment.model');
 const LedgerEntry = require('../../models/ledger-entry.model');
 const WalletTransaction = require('../../models/wallet-transaction.model');
-const { badRequest, notFound, forbidden } = require('../../utils/http-error');
+const { badRequest, unauthorized, notFound, forbidden } = require('../../utils/http-error');
+
+/**
+ * Verifies the HMAC-SHA256 `x-gateway-signature` header against the raw request body.
+ * Checks hex format and buffer byte length before `timingSafeEqual` to avoid RangeError.
+ */
+function verifyWebhookSignature(headers, rawBody) {
+  const signature = headers && headers['x-gateway-signature'];
+  if (typeof signature !== 'string' || !signature || typeof rawBody !== 'string') {
+    throw unauthorized('Missing webhook signature');
+  }
+  if (signature.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(signature)) {
+    throw unauthorized('Invalid webhook signature');
+  }
+
+  const provided = Buffer.from(signature, 'hex');
+  const expected = crypto
+    .createHmac('sha256', config.gatewayWebhookSecret)
+    .update(rawBody)
+    .digest();
+
+  if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
+    throw unauthorized('Invalid webhook signature');
+  }
+}
 
 /**
  * Customer starts an online payment. In production this creates an order at the
@@ -34,49 +60,109 @@ async function initiatePayment(customer, { orderId }) {
  * The gateway retries a webhook until it gets a 2xx response.
  */
 async function handleGatewayWebhook(headers, rawBody, body) {
+  verifyWebhookSignature(headers, rawBody);
+
   const { event, gatewayRef, orderId, amount } = body || {};
-  if (!event || !gatewayRef || !orderId) throw badRequest('invalid webhook payload');
+  if (
+    typeof event !== 'string' ||
+    typeof gatewayRef !== 'string' ||
+    !gatewayRef.trim() ||
+    typeof orderId !== 'string' ||
+    !Types.ObjectId.isValid(orderId) ||
+    typeof amount !== 'number' ||
+    !Number.isFinite(amount) ||
+    amount <= 0
+  ) {
+    throw badRequest('invalid webhook payload');
+  }
+
+  if (event !== 'payment.success' && event !== 'payment.failed') {
+    return { received: true, ignored: true };
+  }
 
   const order = await Order.findById(orderId);
   if (!order) throw notFound('Order not found');
-
-  if (event === 'payment.failed') {
-    await Payment.create({ orderId: order._id, gatewayRef, amount, status: 'failed', raw: body });
-    order.paymentStatus = 'failed';
-    await order.save();
-    return { received: true };
+  if (order.paymentMethod !== 'online') throw badRequest('Order is not an online payment order');
+  if (Math.round(amount * 100) !== Math.round(order.grandTotal * 100)) {
+    throw badRequest('Webhook amount does not match order total');
   }
 
-  if (event !== 'payment.success') return { received: true, ignored: true };
+  const session = await mongoose.startSession();
+  try {
+    try {
+      await session.withTransaction(async () => {
+        const existingPayment = await Payment.findOne({ gatewayRef }).session(session);
+        if (existingPayment) return;
 
-  await Payment.create({ orderId: order._id, gatewayRef, amount, status: 'success', raw: body });
+        if (event === 'payment.failed') {
+          await Payment.create(
+            [{ orderId: order._id, gatewayRef, amount, status: 'failed', raw: body }],
+            { session },
+          );
+          await Order.updateOne(
+            { _id: order._id, paymentStatus: 'pending' },
+            { $set: { paymentStatus: 'failed' } },
+            { session },
+          );
+          return;
+        }
 
-  order.paymentStatus = 'paid';
+        await Payment.create(
+          [{ orderId: order._id, gatewayRef, amount, status: 'success', raw: body }],
+          { session },
+        );
 
-  // store's share after the platform commission
-  const vendorShare = Math.round(amount * (1 - config.vendorCommissionRate) * 100) / 100;
-  await LedgerEntry.create({
-    vendorId: order.vendorId,
-    orderId: order._id,
-    type: 'credit',
-    amount: vendorShare,
-    note: `Online payment ${gatewayRef}`,
-  });
+        const cashback = Math.round(order.grandTotal * config.cashbackRate);
+        const transitioned = await Order.findOneAndUpdate(
+          { _id: order._id, paymentStatus: { $ne: 'paid' } },
+          { $set: { paymentStatus: 'paid', cashbackAmount: cashback } },
+          { session, new: true },
+        );
 
-  // cashback for paying online
-  const cashback = Math.round(order.grandTotal * config.cashbackRate);
-  await User.updateOne({ _id: order.userId }, { $inc: { walletBalance: cashback } });
-  await WalletTransaction.create({
-    userId: order.userId,
-    orderId: order._id,
-    type: 'credit',
-    amount: cashback,
-    reason: 'cashback',
-  });
-  order.cashbackAmount = (order.cashbackAmount || 0) + cashback;
-  await order.save();
+        // Only credit store ledger and customer cashback once on the pending/failed -> paid transition.
+        if (!transitioned) return;
 
-  return { received: true };
+        const vendorShare = Math.round(order.grandTotal * (1 - config.vendorCommissionRate) * 100) / 100;
+        await LedgerEntry.create(
+          [
+            {
+              vendorId: order.vendorId,
+              orderId: order._id,
+              type: 'credit',
+              amount: vendorShare,
+              note: `Online payment ${gatewayRef}`,
+            },
+          ],
+          { session },
+        );
+
+        if (cashback > 0) {
+          await User.updateOne({ _id: order.userId }, { $inc: { walletBalance: cashback } }, { session });
+          await WalletTransaction.create(
+            [
+              {
+                userId: order.userId,
+                orderId: order._id,
+                type: 'credit',
+                amount: cashback,
+                reason: 'cashback',
+              },
+            ],
+            { session },
+          );
+        }
+      });
+    } catch (err) {
+      if (err && err.code === 11000) {
+        return { received: true };
+      }
+      throw err;
+    }
+
+    return { received: true };
+  } finally {
+    await session.endSession();
+  }
 }
 
-module.exports = { initiatePayment, handleGatewayWebhook };
+module.exports = { initiatePayment, handleGatewayWebhook, verifyWebhookSignature };
