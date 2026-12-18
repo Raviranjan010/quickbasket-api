@@ -2,6 +2,7 @@ const express = require('express');
 const { errorHandler, notFoundHandler } = require('./middleware/error-handler');
 
 const app = express();
+app.disable('x-powered-by');
 
 // Raw body is kept for the payment webhook (gateways sign the raw body).
 app.use(

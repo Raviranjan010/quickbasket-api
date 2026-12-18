@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const { Types } = mongoose;
 const User = require('../../models/user.model');
@@ -12,7 +13,25 @@ const Counter = require('../../models/counter.model');
 const { orderJobsQueue, buildOrderJobs } = require('../../queues/order-jobs.queue');
 const { invalidateStoreAndHome } = require('../../utils/cache');
 const { haversineKm, deliveryFeeForKm } = require('../../utils/geo');
-const { badRequest, notFound, forbidden } = require('../../utils/http-error');
+const { badRequest, notFound, forbidden, conflict } = require('../../utils/http-error');
+
+function hashOrderPayload(body) {
+  const normalized = {
+    storeId: String(body.storeId),
+    paymentMethod: body.paymentMethod,
+    deliveryAddress: {
+      line1: body.deliveryAddress.line1.trim(),
+      lat: body.deliveryAddress.lat,
+      lng: body.deliveryAddress.lng,
+    },
+    items: body.items.map((it) => ({
+      productId: String(it.productId),
+      quantity: it.quantity,
+      price: it.price ?? null,
+    })),
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+}
 
 async function nextOrderNumber() {
   const existing = await Counter.findOneAndUpdate(
@@ -75,14 +94,21 @@ function validatePlaceOrder(body) {
  * `price` is the price the app showed the customer on the product screen.
  */
 async function placeOrder(customer, body, idempotencyKey) {
+  validatePlaceOrder(body);
+
   let normKey = null;
+  let requestHash = null;
   if (idempotencyKey !== undefined && idempotencyKey !== null && idempotencyKey !== '') {
     if (typeof idempotencyKey !== 'string' || idempotencyKey.trim().length > 128) {
       throw badRequest('Invalid Idempotency-Key');
     }
     normKey = idempotencyKey.trim();
+    requestHash = hashOrderPayload(body);
     const existing = await Order.findOne({ userId: customer._id, idempotencyKey: normKey }).lean();
     if (existing) {
+      if (existing.idempotencyHash && existing.idempotencyHash !== requestHash) {
+        throw conflict('Idempotency-Key already used with a different request payload');
+      }
       const store = await User.findById(existing.vendorId).select('storeName').lean();
       const summary = formatOrderSummary(existing, store);
       Object.defineProperty(summary, '_replayed', { value: true, enumerable: false });
@@ -90,7 +116,6 @@ async function placeOrder(customer, body, idempotencyKey) {
     }
   }
 
-  validatePlaceOrder(body);
   const { storeId, items, paymentMethod, deliveryAddress } = body;
 
   const store = await User.findById(storeId);
@@ -179,7 +204,10 @@ async function placeOrder(customer, body, idempotencyKey) {
         grandTotal,
         deliveryAddress,
       };
-      if (normKey) orderDoc.idempotencyKey = normKey;
+      if (normKey) {
+        orderDoc.idempotencyKey = normKey;
+        orderDoc.idempotencyHash = requestHash;
+      }
 
       const [createdOrder] = await Order.create([orderDoc], { session });
       order = createdOrder;
@@ -217,6 +245,9 @@ async function placeOrder(customer, body, idempotencyKey) {
     if (err && err.code === 11000 && normKey) {
       const existing = await Order.findOne({ userId: customer._id, idempotencyKey: normKey }).lean();
       if (existing) {
+        if (existing.idempotencyHash && existing.idempotencyHash !== requestHash) {
+          throw conflict('Idempotency-Key already used with a different request payload');
+        }
         const summary = formatOrderSummary(existing, store);
         Object.defineProperty(summary, '_replayed', { value: true, enumerable: false });
         return summary;

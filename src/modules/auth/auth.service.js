@@ -33,7 +33,15 @@ async function register({ name, phone, password }) {
   if (exists) throw badRequest('phone already registered');
 
   const passwordHash = await bcrypt.hash(password, 10);
-  const user = await User.create({ name: trimmedName, phone, passwordHash, role: 'customer' });
+  let user;
+  try {
+    user = await User.create({ name: trimmedName, phone, passwordHash, role: 'customer' });
+  } catch (err) {
+    if (err && err.code === 11000) {
+      throw badRequest('phone already registered');
+    }
+    throw err;
+  }
   return { token: signToken(user), user: publicUser(user) };
 }
 

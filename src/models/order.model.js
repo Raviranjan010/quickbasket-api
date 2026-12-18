@@ -4,6 +4,7 @@ const orderSchema = new Schema(
   {
     orderNumber: { type: String, required: true, unique: true },
     idempotencyKey: { type: String },
+    idempotencyHash: { type: String },
     userId: { type: Types.ObjectId, ref: 'User', required: true },
     vendorId: { type: Types.ObjectId, ref: 'User', required: true },
     status: {
